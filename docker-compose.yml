@@ -1,0 +1,40 @@
+# Local development stack. The same file will later run on the VM (docs/ARCHITECTURE.md §7).
+# Start:  docker compose up -d      Stop: docker compose down      Logs: docker compose logs -f neo4j
+services:
+  neo4j:
+    image: neo4j:2026.09.0-community
+    container_name: ic-neo4j
+    restart: unless-stopped
+    ports:
+      # Bound to localhost only, so Neo4j is never reachable from your network
+      - "127.0.0.1:7474:7474"   # Browser UI: http://localhost:7474
+      - "127.0.0.1:7687:7687"   # Bolt (Python driver): bolt://localhost:7687
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:?set NEO4J_PASSWORD in .env}
+      NEO4J_PLUGINS: '["apoc"]'
+      # Sized for an 8 GB Rancher Desktop VM; leaves room for the OS file cache,
+      # which holds the vector and full-text index files. Raise on the 16 GB VM.
+      # Total: 2G heap + 2G page cache = 4 GB, plus some JVM overhead.
+      # Requires the Docker VM to have more memory than that, or Neo4j
+      # exits with "Invalid memory configuration - exceeds physical memory".
+      # Check: docker info --format '{{.MemTotal}}'
+      NEO4J_server_memory_heap_initial__size: 2G
+      NEO4J_server_memory_heap_max__size: 2G
+      NEO4J_server_memory_pagecache_size: 2G
+      NEO4J_db_tx__log_rotation_retention__policy: 1G size
+    volumes:
+      # Named volumes: much faster than bind mounts on macOS
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+      # Folder for files to load or dumps to restore
+      - ./neo4j-import:/import
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:7474 >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+volumes:
+  neo4j_data:
+  neo4j_logs:

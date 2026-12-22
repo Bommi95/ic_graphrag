@@ -1,0 +1,9 @@
+.env
+__pycache__/
+.venv/
+neo4j-import/*
+!neo4j-import/.gitkeep
+# Large generated data
+data/pipelines/output/
+*.log
+.DS_Store
