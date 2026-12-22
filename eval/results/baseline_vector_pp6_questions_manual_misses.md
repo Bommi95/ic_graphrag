@@ -52,9 +52,9 @@
 
 ## what roles ATP2C1 and ATP2A2 genes might play a role in the IC/BPS?
 
-*Evidence rank:* not in top 10 · paper `PMC10000272`
+*Evidence rank:* 6 · paper `PMC10000272`
 
-**Evidence:** > it is therefore possible that mutations in SERCA2 result in altered DRG neuron function and pain perception and also cause dysregulated cell proliferation in the urogenital tract resulting in the bladder balding and Hunner's ulcer often seen in IC/BPS.
+**Evidence:** > In IC/BPS probands, we identified rare variants in two bladder-expressed genes in the ATP-family - ATP2A2 and ATP2C1. Pathogenic variants in these genes cause two related skin disorders called Darier-White and Hailey-Hailey disease, respectively. Individuals with these disorders present with vesicular or blistering skin lesions that can affect the genitourinary areas and cause pain (Table 7 ). The clinical follow-up of the affected individuals with ATP2A2 and ATP2C1 gene variants demonstrated that they all have skin findings consistent with Darier-White and Hailey-Hailey disease. These findings suggested that molecular defects that primarily manifest in skin and mucosal epithelial injury may also participate in the pathogenesis of urothelial defects and IC/BPS.
 
 **Retrieved instead:**
 

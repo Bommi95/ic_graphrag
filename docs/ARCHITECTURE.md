@@ -1,6 +1,6 @@
 # IC GraphRAG: Architecture
 
-Status: draft, updated 2026-10-16. Decisions marked **Open** are not made yet.
+Status: draft, updated 2026-12-22. Decisions marked **Open** are not made yet.
 
 ## 1. What the system does
 
@@ -92,10 +92,12 @@ One clean record per paper for all 5,297 papers, built from `_core_records.jsonl
 - 311 patents match the query; none have full text. They stay in `papers.jsonl` but are not loaded into the graph.
 - MeSH tags are missing for ~half the full-text papers because their journals are not MEDLINE-indexed (not indexing lag: coverage is ~50% in every period). Topic filters should not rely on tags alone, and entity resolution (step 5) uses the MeSH vocabulary, not the tags.
 
-### Step 3: Chunk: `chunker.py` → `chunks.jsonl`
+### Step 3: Chunk (done): `chunker.py` → `parents.jsonl`, `chunks.jsonl`, `abbreviations.jsonl`
 Chunks serve two consumers, retrieval (step 4) and extraction (step 5), and are measured for both (section 8).
 
-**Scope:** the 1,021 full-text papers with `retracted: false` (~6M tokens). Abstract-only papers are not chunked for now; they stay in the metadata graph.
+**Scope:** the 1,019 full-text papers that are not retracted and are in English (~6M tokens). Abstract-only papers are not chunked; they stay in the metadata graph.
+
+**Abstract:** each paper's abstract becomes its own "Abstract" parent with its own children (`<paper>_ABS`, position -1), outside the body's reading-order chain. It is skipped when it duplicates the start of the body. The abstract is also stored as `Paper.abstract` (searchable via `paper_ft`).
 
 **Structure: parent-child, `top_section` strategy (decided 2026-12-04)**
 
@@ -117,7 +119,7 @@ Chunks serve two consumers, retrieval (step 4) and extraction (step 5), and are 
 
   Hit@5 is similar across strategies (within noise at 100 questions); `top_section` wins on parent context (evidence in the answering context for 92% of questions) with natural, capped parents. Its cost is the largest parent context; if needed, lower the parent cap or send fewer parents.
 - Token counts use `tiktoken` (`o200k_base`).
-- Volume (full corpus, measured): ~16k children, ~6.5k parents.
+- Volume (full corpus, measured): 17,870 children (mean 337 tokens), 7,536 parents (mean 800 tokens; body sections 865), of which 973 are Abstract parents.
 - No overlap between children: structure-aware cuts end on paragraph boundaries, and the parent supplies surrounding context.
 
 **Context header (prefixed to every child before embedding and extraction):**
@@ -125,29 +127,27 @@ Chunks serve two consumers, retrieval (step 4) and extraction (step 5), and are 
 [Title: {title}]
 [Year: {year} | Type: {article_types}]
 [Section: {section path, e.g. Results > Mast Cell Analysis}]
-[Acronyms: {this paper's abbreviation map, e.g. PPS=pentosan polysulfate sodium}]
+[Acronyms: {this paper's abbreviations that appear in this child, e.g. PPS=pentosan polysulfate sodium}]
 ---
 {child text}
 ```
-- The header lets a chunk read in isolation resolve "the cohort" or "PPS". It costs tokens on every chunk, so it counts toward the size budget. **Open**: header inside the 500 or on top.
-- **Acronyms:** each paper's abbreviation map is detected once per paper (scispaCy `AbbreviationDetector`) before splitting and put in the header. Acronyms are **not** find-and-replaced in the text: that inflates tokens and distorts the original wording. The map is per paper because acronyms collide across papers (PPS = pentosan polysulfate sodium, or post-polio syndrome).
+- The header lets a chunk read in isolation resolve "the cohort" or "PPS". It is added **on top of** the ~500-token child limit (median ~50 tokens). The Acronyms line appears only when the child uses one of the paper's abbreviations.
+- **Acronyms** (`abbreviations.py`): each paper's abbreviation map is detected once per paper with our own implementation of the Schwartz & Hearst (2003) algorithm, the one scispaCy's `AbbreviationDetector` uses; scispaCy itself is not used because it requires numpy < 2, which conflicts with the embedding stack. Filters reject non-abbreviations (units like "5 μM", capitalized words like "(Sigma)", figure panels). Measured on 20 papers: ~16 abbreviations per paper, ~1% wrong long forms. Acronyms are **not** find-and-replaced in the text: that inflates tokens and distorts the original wording. The map is per paper because acronyms collide across papers (AUC = area under the curve, or acute uncomplicated cystitis). Maps are saved to `abbreviations.jsonl` for entity resolution later.
 
 **Cleaning before splitting:**
-- Drop noise sections: references, acknowledgments, funding, author contributions, conflicts of interest, data availability, footnotes.
-- Remove inline citation markers ("[1, 2]", "(Smith et al., 2018)"). They waste tokens, blur embeddings and look like entities to the extractor. Since the raw XML is saved, prefer removing JATS `<xref ref-type="bibr">` elements at parse time over regex on text.
-- Mark figure and table caption paragraphs as such (parser can tag paragraphs from `<fig>` / `<table-wrap>`), so they don't blend into discussion text.
+- Drop noise sections: references, acknowledgments, funding, author contributions, conflicts of interest, data availability, footnotes, supplementary material.
+- Inline citation markers are removed at parse time: JATS `<xref ref-type="bibr">` elements and superscripts made only of them, plus leftover "[, ]" / "( –)". Plain-text author-year citations not marked up in the XML remain.
+- Figure and table captions are separate paragraphs typed `caption` (`paragraph_types`); table bodies and formulas are dropped. Lists are typed `list_item`. Known issue: list items nested inside a paragraph are joined without separators (see TODO).
 - Drop exact repeated paragraphs within a paper (boilerplate, repeated table footnotes; ~2.8% of paragraphs).
-- Skip the abstract when it duplicates the start of the body (~24 papers where the "abstract" is the opening paragraph).
-- Character normalization (dash, quote, space variants; µ→μ) from an explicit table, applied to chunk text and to user queries alike. Meaningful symbols (± ≥ ° Greek letters) are kept. **Open**: final table.
-- **Open**: abstract as its own first chunk.
+- Character normalization (`text_normalize.py`): an explicit table maps dash, quote and space variants, invisible characters and µ→μ; meaningful symbols (± ≥ ° Greek letters, super/subscripts) are kept. Applied to chunk text, section headings and titles, and must be applied to user queries too (`ask.py` does).
 
-**Each child record keeps:** `chunk_id` (stable across reruns, e.g. `PMC1234567_C004`), `parent_id`, `paper_id`, `section` path, `position`, `prev_id`/`next_id`, `text` (with header), `raw_text` (without header), and copies of `year` and `article_types` for fast filtering. Parents are stored with their own id, text and section.
+**Each child record keeps:** `chunk_id` (deterministic: `<paper>_P03_C01`, or `<paper>_ABS_C00` for the abstract), `parent_id`, `paper_id`, `section` path(s), `position`, `prev_id`/`next_id`, `text` (with header), `raw_text` (without header), `acronyms`, `tokens`, and copies of `year` and `article_types` for fast filtering. Parents are stored with their own id, text, section, position and `child_ids`.
 
-### Step 4: Embed: `embed.py`
-- **Model: BGE-M3** (open-source, multilingual, up to 8,192 tokens). Runs locally on the Mac (Apple GPU via PyTorch MPS) for the bulk job; on CPU at query time.
-- BGE-M3 also produces sparse (lexical) weights. **Open**: store them for hybrid search, or rely on Neo4j's Lucene full-text index for the keyword half (Neo4j has no native sparse-vector index, so sparse weights would need custom scoring).
-- Batch job, resumable. Store the model name and dimensions alongside the vectors; queries must use the same model and the same header format.
-- Before committing, the retrieval eval (section 8) confirms BGE-M3 on this corpus.
+### Step 4: Embed (done): `embed.py`
+- **Model: BGE-M3** (open-source, multilingual, up to 8,192 tokens, 1,024-dimension dense vectors, normalized). Embeds each child's `text` (header + content).
+- Ran on CPU (~2.7 chunks/s, ~1.8 hours for 17,870 chunks): macOS 13.5 does not support PyTorch's Mac GPU backend (needs macOS 14+). `--device auto` uses the GPU after an OS upgrade.
+- Resumable: vectors are saved in shards of 1,000 chunks (`embeddings/bge-m3/shard_*.npz`, 75 MB total), each with a fingerprint of its chunk texts, so re-chunking re-embeds only changed shards.
+- BGE-M3 also produces sparse (lexical) weights; not used. Neo4j's Lucene full-text index provides the keyword half of hybrid search (Neo4j has no native sparse-vector index).
 
 ### Step 5: Extract: `extract.py` → `entities.jsonl`
 LLM extraction of entities and relationships from each child chunk (with its header), against a fixed schema.
@@ -160,8 +160,10 @@ LLM extraction of entities and relationships from each child chunk (with its hea
 - **Pilot before scale:** ~50 docs first, measured against hand-labeled chunks (section 8). The full corpus is ~6M tokens of paper text; per-chunk prompt overhead (instructions, schema, header) multiplies the input, so measure tokens per chunk in the pilot.
 - **Open**: scope. Extract from all sections, or only abstract, results and discussion (introductions restate general knowledge and add many redundant edges to broad terms; results and discussion hold the papers' own findings).
 
-### Step 6: Load: `load_neo4j.py`
-Idempotent `MERGE` loads in batches of about 1,000. Creates the schema in section 5. Run from the laptop against the VM's Neo4j through an SSH tunnel (Neo4j is never exposed publicly).
+### Step 6: Load (layers 1 and 2 done): `load_neo4j.py`, `load_chunks.py`
+- `load_neo4j.py` loads the metadata layer from `papers.jsonl` (patents excluded); `load_chunks.py` loads parents, chunks and their vectors, linked to papers by PMCID (Paper ids are PMIDs).
+- Both are idempotent: `MERGE` on ids, then `SET`. `load_neo4j.py` replaces each paper's metadata links on every run; `load_chunks.py` replaces `NEXT` links in a second pass. Every run stamps what it loaded (`load_run`); nodes no longer in the files are reported, and deleted only with `--prune`. Each script only touches its own relationship types, so they can be rerun independently.
+- Run from the laptop against the VM's Neo4j through an SSH tunnel (Neo4j is never exposed publicly).
 
 To update later: rerun steps 1–6 for new papers only. Every step works from IDs, so already-processed papers are skipped.
 
@@ -215,8 +217,9 @@ LAYER 3 · KNOWLEDGE                     │     extract.py · stages 3–4 · L
          article_types[], retracted, language, open_access, has_full_text})
 (:Author {key, name, orcid?})         (:Journal {title, issn})
 (:MeshTerm {name})                    (:Chemical {name, registry_no?})
-(:ParentChunk {id, text, section, position})     // position -1 = Abstract
-(:Chunk {id, text, raw_text, section, position, year, article_types[], embedding})
+(:ParentChunk {id, paper_id, text, tokens, section, position})   // position -1 = Abstract
+(:Chunk {id, paper_id, parent_id, text, raw_text, tokens, section, position, year,
+         article_types[], acronyms[], embedding})   // acronyms as "SF=long form" strings
 
 (Paper)-[:WRITTEN_BY {position}]->(Author)
 (Paper)-[:PUBLISHED_IN]->(Journal)
@@ -241,15 +244,15 @@ Indexes:
 
 | Index | On | Purpose |
 |---|---|---|
-| Uniqueness constraints | `Paper.id`, `Author.key`, `MeshTerm.name`, `Chemical.name`, `ParentChunk.id`, `Chunk.id` | Idempotent loads |
-| Range | `Paper.year`, `Paper.citations`, `Chunk.year` | Filters and sorting |
+| Uniqueness constraints | `Paper.id`, `Author.key`, `Journal.key`, `MeshTerm.name`, `Chemical.name`, `ParentChunk.id`, `Chunk.id` | Idempotent loads |
+| Range | `Paper.year`, `Paper.citations`, `Paper.pmcid`, `Chunk.year` | Filters, sorting; `pmcid` links chunks to papers |
 | Full-text `paper_ft` | `Paper.title`, `Paper.abstract` | Metadata keyword search |
 | Full-text `author_ft` | `Author.name` | Author search with fuzzy matching |
-| Full-text `entity_ft` | entity `name`, `aliases` | Find graph entities from a question ("BPS" → bladder pain syndrome) |
-| Full-text `chunk_ft` | `Chunk.text` | Keyword half of hybrid search |
+| Full-text `chunk_ft` | `Chunk.raw_text` (without the header, which repeats the title in every chunk) | Keyword half of hybrid search |
 | Vector `chunk_vec` | `Chunk.embedding` (cosine, BGE-M3 dense, 1,024 dims) | Semantic half of hybrid search |
+| Full-text `entity_ft` (stage 3) | entity `name`, `aliases` | Find graph entities from a question ("BPS" → bladder pain syndrome) |
 
-Size estimate: ~12k chunks + ~4.6k parents: text well under 0.5 GB, vectors ~50 MB, plus metadata and the extracted graph (size known after the pilot). Fits easily in the 8 GB local VM and the 16 GB server.
+Size (measured): 17,870 chunks + 7,536 parents, vectors 75 MB, plus metadata; the extracted graph is sized after the pilot. Fits easily in the 8 GB local VM and the 16 GB server.
 
 ## 6. Online workflow (query time)
 
@@ -260,17 +263,15 @@ Filters: `q` (title/abstract keywords), `author`, `journal`, `year_from/to`, `ar
 Returns papers plus **facet counts** (by year, article type, top MeSH terms) so the UI can show "RCT (41) · Review (210) …". This is plain Cypher aggregation over the filtered set.
 
 ### `GET /search`: corpus search (hybrid)
-1. Embed the query with BGE-M3.
-2. Run both searches over child chunks:
-   - vector: top 100 chunks from `chunk_vec`
-   - keyword: top 100 chunks from `chunk_ft` (or BGE-M3 sparse scores; see step 4)
-3. Apply metadata filters:
-   - **Selective filter** (e.g. "RCTs"): skip the approximate index and compute exact cosine similarity over just the filtered chunks. This is fast at this size and never misses results.
-   - **Broad or no filter:** over-fetch from the indexes and filter afterwards.
-   - Check whether the deployed Neo4j version supports filtering inside the vector index; if so, use that instead.
-4. Merge the two ranked lists with Reciprocal Rank Fusion.
-5. Group by paper (best chunk per paper, at most N per paper) and return passages with paper metadata and the matched section.
-6. **Optional, later:** a reranker model on the top ~50 for better ordering.
+Implemented in `ask.py` (`retrieve()`, `--mode vector|keyword|hybrid`); the API will wrap it.
+1. Normalize the question (`text_normalize.py`) and embed it with BGE-M3.
+2. Run both searches over child chunks, 50 candidates each:
+   - vector: `chunk_vec` (meaning)
+   - keyword: `chunk_ft`, Lucene BM25 (exact terms such as gene names); Lucene operators in the question are escaped
+3. Merge the two ranked lists with Reciprocal Rank Fusion (`1 / (60 + rank)` summed; ranks only, since cosine and BM25 scores are not comparable).
+4. Limit chunks per paper (`max_per_paper`; 2 by default, 6 tested better on the manual set) and return the top passages with paper metadata and matched section; each hit expands to its parent section for the answer.
+5. **Next:** a reranker (`bge-reranker-v2-m3`, cross-encoder) on the ~50 fused candidates, to fix within-paper ranking (section 8).
+6. **Later:** metadata filters inside search. Selective filter (e.g. "RCTs"): compute exact cosine similarity over just the filtered chunks; broad or no filter: over-fetch and filter afterwards. Use in-index filtering if the Neo4j version supports it. Note: `db.index.vector.queryNodes` is deprecated in favor of Cypher's `SEARCH` clause; switch when convenient.
 
 ### `POST /ask`: GraphRAG answers
 1. **Route** the question (LLM classifier or rules):
@@ -323,7 +324,26 @@ Four levels. Test sets live in `eval/` and are versioned with the code.
 - **Duplicates:** no repeated paragraphs within a paper; no chunk from a dropped section (references, funding, …) or a retracted paper.
 - **Mini retrieval sandbox:** embed the chunks of ~100 papers, run 3–5 real questions, read the top 5 chunks. If the right paper is found but the chunk cuts off where the finding is explained, revisit overlap or parent size.
 
-**Question set:** 30–50 real questions written by someone who knows the domain, covering each question type in section 1 (lookup, explanatory, cross-paper, multi-hop, counting). Each has a reference answer and the papers that support it. Write it early: it is reused in stages 2, 3 and 4.
+**Question sets** (`eval/`): each question has a paper, an answer and an evidence quote; a hit needs the right paper AND the quote (normalized) inside the retrieved chunk.
+- `questions.jsonl`: 100 questions generated by an LLM from sampled paragraphs (`gen_questions.py`), spread across section types. They reuse the passages' own terms, so they favor keyword search.
+- `questions_manual.jsonl`: 18 questions written by hand from four papers, in a user's own words. Smaller but more realistic; each question is ~5.5 points, so read the misses rather than small percentage differences.
+
+**Baseline results** (`eval_baseline.py`, full corpus in Neo4j, abstracts included; `eval/results/baseline_summary.jsonl`):
+
+| Set | Mode | Per paper | Hit@5 | Hit@10 | MRR@10 | Parent Hit@5 | Paper Hit@5 |
+|---|---|---|---|---|---|---|---|
+| generated (100) | vector | 2 | 59% | 59% | 0.512 | 72% | 93% |
+| generated (100) | keyword | 2 | 78% | 79% | 0.677 | 81% | 98% |
+| generated (100) | hybrid | 2 | 72% | 73% | 0.639 | 79% | 94% |
+| manual (18) | vector | 6 | 50% | 61% | 0.381 | 67% | 78% |
+| manual (18) | keyword | 6 | 50% | 61% | 0.296 | 61% | 83% |
+| manual (18) | **hybrid** | **6** | **61%** | **78%** | **0.384** | **72%** | **83%** |
+
+What the results show:
+- Paper-level retrieval works (Paper Hit@5 ~80–95%); picking the right chunk within a paper is the weak spot. Papers restate findings in Abstract, Results and Discussion, chunk headers repeat the title, and synonyms (SERCA2 vs. ATP2A2) defeat keyword search.
+- Raising the per-paper limit from 2 to 6 raised manual-set Hit@10 from 39% to 72% (before one quote correction), but MRR stays low: the evidence is retrieved but ranked low. This motivates the reranker.
+- Excluding abstract chunks improves scores slightly on the generated set, which only asks about body passages; abstracts stay searchable since they may serve broad user questions.
+- Some misses are grading artifacts: general questions ("which neurons regulate bladder pain?") answered by other papers count as misses. One real failure (the "relatives" question) retrieved the wrong sense of "family", which points to query rewriting as a future fix.
 
 Chunk size is judged by both retrieval and extraction measures. If they disagree, keep retrieval chunks and give extraction wider context via the parent chunk or the `NEXT` links instead of re-chunking.
 
@@ -332,8 +352,8 @@ Chunk size is judged by both retrieval and extraction measures. If they disagree
 | Stage | Delivers | Main work |
 |---|---|---|
 | 0 (done) | Clean data | Fixed pipeline; `IC_QUERY`; `output/ic_bps/` (5,297 papers, 1,026 full text); `papers.jsonl` |
-| 1 | Metadata graph | Neo4j schema + loader for papers/authors/journals/MeSH/chemicals; `/papers`; already entity-aware via MeSH, no LLM cost |
-| 2 | Corpus search + baseline | Chunking (parent-child, header, acronyms, cleaning) + chunk checks → question set → BGE-M3 embed → load; `/search` hybrid; baseline score on the question set |
+| 1 (loaded) | Metadata graph | `load_neo4j.py` for papers/authors/journals/MeSH/chemicals; already entity-aware via MeSH, no LLM cost. `/papers` endpoint still to build |
+| 2 (mostly done) | Corpus search + baseline | Done: chunking, embedding, `load_chunks.py`, hybrid search in `ask.py`, two question sets, baseline scores (section 8). Remaining: reranker, final per-paper limit, `/search` endpoint |
 | 3 | Extracted graph (pilot) | Schema from MeSH tally + LLM induction; extraction pilot on ~50 docs with structured outputs; labeled extraction set; entity resolution to MeSH |
 | 4 | GraphRAG | Full extraction (Batch API); VectorCypher + Text2Cypher + router; cited `/ask`; compare against the stage 2 baseline |
 | 5 | Deploy | VM, Compose, Caddy, backups |
@@ -344,10 +364,10 @@ Each stage is usable on its own. The LLM cost sits in stage 4 and runs only afte
 
 | Decision | Options | How to decide |
 |---|---|---|
-| Header inside the 500-token budget | inside / on top | Size distribution; BGE-M3's limit is not a constraint (8,192) |
-| Abstract as its own chunk | yes / no | Retrieval eval |
-| Character normalization table | proposed groups (section 4, step 3) | Review against corpus character counts |
-| Keyword half of hybrid search | Lucene full-text / BGE-M3 sparse | Retrieval eval |
+| Abstract chunks in search | keep (current) / filter out | Retrieval eval on questions that abstracts should answer; the current test sets only cover body passages |
+| Per-paper limit in search | 2 (default) / 6 (better on the manual set) | Re-check after adding the reranker |
+| Reranker | `bge-reranker-v2-m3` on ~50 candidates | MRR on both question sets; latency on CPU |
+| Query rewriting | none / LLM rewrite into literature vocabulary | Misses like the "relatives" question |
 | UI | Streamlit / JS frontend | Who the users are; Streamlit if mainly internal |
 | OpenAI model for extraction | small/cheap model | Extraction measures on the pilot, cost per chunk |
 | OpenAI model for `/ask` and Text2Cypher | **Open** | Answer quality on the question set, cost per answer |

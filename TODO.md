@@ -16,14 +16,15 @@ Stages follow `docs/ARCHITECTURE.md` §9. Each step: test on a small sample, che
 - [x] Local Neo4j via Docker Compose (Rancher Desktop), `.venv`, `check_neo4j.py`
 
 ## Housekeeping
-- [ ] Add `langchain-text-splitters==1.1.3` (and later `tiktoken`, scispaCy) to `requirements.txt`.
+- [x] `requirements.txt` pins every package the pipeline uses (scispaCy not needed: abbreviations use our own Schwartz & Hearst implementation).
+- [x] Code in a private GitHub repo (github.com/Bommi95/ic_graphrag).
 - [ ] Decide: switch to `uv` (lock file, `pyproject.toml`) or stay with venv + pip.
 - [ ] `ensure_ascii=False` when writing JSON, so files show "–" instead of `–` (readability only).
-- [ ] Delete superseded data and scripts once confirmed: `output/_ic_bps_patched/`, `make_subset.py`, `output/interstitial_cystitis/` (5.9 GB), `recursion_demo.py`.
+- [x] Deleted superseded data and scripts (`output/interstitial_cystitis/`, `output/_ic_bps_patched/`, `make_subset.py`, `recursion_demo.py`).
 
 ## Stage 1: Metadata graph
 - [x] Decide: patents are not loaded (311 in the catalog); article types stay a list property on `Paper`.
-- [ ] `load_neo4j.py`: constraints and indexes, then load Paper, Author, Journal, MeshTerm, Chemical and their relationships.
+- [x] `load_neo4j.py`: constraints and indexes, then Paper, Author, Journal, MeshTerm, Chemical and their relationships (idempotent, `--prune`).
 - [ ] Try metadata queries in Neo4j Browser (filters, facet counts, MeSH browsing).
 - [ ] `/papers` endpoint.
 
@@ -33,24 +34,16 @@ Stages follow `docs/ARCHITECTURE.md` §9. Each step: test on a small sample, che
 - [x] Compare 4 strategies (`chunk_experiments.py`) and score them on 100 generated questions (`gen_questions.py`, `score_retrieval.py`).
 - [x] Decision: **`top_section`** (parent = top-level section, capped at 2,000 tokens; children ≤ ~500 tokens of whole paragraphs; no overlap). Hit@5 85%, parent Hit@5 92%. See `docs/ARCHITECTURE.md` step 3.
 - [ ] Optional: re-test with a lower parent cap (e.g. 1,500) if answering context turns out too expensive.
-- [ ] Optional: merge a child's tail under ~100 tokens into the previous child (7% tiny children) and re-score.
+- [ ] Optional: merge a child's tail under ~100 tokens into the previous child (~6% tiny children) and re-score.
 
-### Chunking (`chunker.py` → `chunks.jsonl`)
-Scope: the 1,021 full-text, non-retracted papers. Abstract-only papers are not chunked.
-- [ ] Cleaning before splitting:
-  - [ ] Drop noise sections (references, acknowledgments, funding, author contributions, conflicts of interest, data availability, footnotes).
-  - [ ] Skip papers with `retracted: true` in `papers.jsonl`.
-  - [ ] Remove inline citation markers; prefer dropping `<xref ref-type="bibr">` in the parser (XML is saved) over regex.
-  - [ ] Tag figure/table caption paragraphs in the parser and label them in chunks.
-  - [ ] Drop exact repeated paragraphs within a paper.
-  - [ ] Skip the abstract when it duplicates the start of the body.
-  - [ ] Character normalization module (`text_normalize.py`): explicit table for dashes, quotes, spaces, µ→μ; keep ± ≥ ° and Greek letters. Use the same function for user queries.
-- [ ] Acronyms: run scispaCy `AbbreviationDetector` once per paper, keep the map scoped to that paper; no find-and-replace in the text.
-- [ ] Parent chunks: `top_section` (reuse `top_section()` / `pack()` from `chunk_experiments.py`).
-- [ ] Child chunks: whole paragraphs packed to ~500 tokens; oversized paragraphs split with `RecursiveCharacterTextSplitter` (token-counted).
-- [ ] Context header on every child: title, year, article types, section path, acronym map. Decide whether it counts toward the 500.
-- [ ] Records: stable `chunk_id`, `parent_id`, `paper_id`, section path, `position`, `prev_id`/`next_id`, `text` (with header), `raw_text`, `year`, `article_types`; parents stored separately.
-- [ ] Decide: abstract as its own first chunk (currently not chunked: chunks come from body sections only).
+### Chunking (done): `chunker.py` → `parents.jsonl`, `chunks.jsonl`, `abbreviations.jsonl`
+- [x] Cleaning: noise sections dropped; retracted and non-English papers skipped; citation markers removed in the parser; captions typed and separated; repeated paragraphs dropped; duplicate abstracts skipped.
+- [x] Character normalization (`text_normalize.py`), also applied to queries in `ask.py`.
+- [x] Acronyms: own Schwartz & Hearst implementation (`abbreviations.py`; scispaCy conflicts with numpy 2); only the abbreviations used in a chunk go in its header.
+- [x] Parents (`top_section`) and children; abstract as its own "Abstract" parent outside the reading-order chain.
+- [x] Context header (title, year, types, section path, acronyms), added on top of the 500-token child limit.
+- [x] Records with deterministic ids (`<paper>_P03_C01`, `<paper>_ABS_C00`), `prev_id`/`next_id`, `raw_text`, `acronyms`, `tokens`.
+- [x] Full run: 17,870 chunks, 7,536 parents.
 - [ ] Find out why the learning-exercise DB had 623 chunks for one article (about 5x the expected count).
 
 ### Later: parser fixes
@@ -70,13 +63,17 @@ The parser currently keeps only captions (label + caption + table footnotes) and
 - [ ] Mini retrieval sandbox: BGE-M3 on ~100 papers' chunks, 3–5 real questions, read the top 5.
 
 ### Retrieval
-- [ ] Write the question set: 30–50 real questions covering lookup, explanatory, cross-paper, multi-hop and counting, each with a reference answer and supporting papers (`eval/questions.jsonl`).
-- [ ] Time BGE-M3 on 1,000 chunks on the Mac (MPS); confirm it on the question set (recall@10, MRR).
-- [ ] Compare chunk sizes / overlap on retrieval measures.
-- [ ] Decide: Lucene full-text vs. BGE-M3 sparse weights for the keyword half.
-- [ ] Embed all chunks and load chunks + parents with vector and full-text indexes.
-- [ ] `/search` hybrid (vector + keyword + metadata filters, RRF).
-- [ ] Baseline score: plain chunk RAG on the question set.
+- [x] Embed all chunks (`embed.py`, BGE-M3, CPU, resumable shards) and load chunks + parents with vector and full-text indexes (`load_chunks.py`).
+- [x] Keyword half: Lucene full-text index on `Chunk.raw_text` (BGE-M3 sparse weights not used).
+- [x] `ask.py`: vector / keyword / hybrid (RRF) search, per-paper limit, parent context, cited OpenAI answers.
+- [x] Question sets: 100 generated (`eval/questions.jsonl`) + 18 manual (`eval/questions_manual.jsonl`).
+- [x] Baseline scores (`eval_baseline.py`; see `docs/ARCHITECTURE.md` section 8). Best on the manual set: hybrid, 6 per paper, Hit@5 61%, Hit@10 78%, MRR 0.384.
+- [ ] Reranker (`bge-reranker-v2-m3`) on the ~50 fused candidates; re-score both sets.
+- [ ] Settle the per-paper limit (2 vs. 6) after the reranker.
+- [ ] Decide on abstract chunks in search (keep vs. filter); needs questions abstracts should answer.
+- [ ] Consider query rewriting (LLM) for vocabulary mismatches (e.g. the "relatives" question).
+- [ ] Switch `db.index.vector.queryNodes` (deprecated) to Cypher's `SEARCH` clause.
+- [ ] Metadata filters inside search, then the `/search` endpoint.
 
 ## Stage 3: Extracted graph (pilot)
 ### Schema

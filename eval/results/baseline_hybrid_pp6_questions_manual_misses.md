@@ -50,22 +50,6 @@
 
 ---
 
-## what roles ATP2C1 and ATP2A2 genes might play a role in the IC/BPS?
-
-*Evidence rank:* not in top 10 · paper `PMC10000272`
-
-**Evidence:** > it is therefore possible that mutations in SERCA2 result in altered DRG neuron function and pain perception and also cause dysregulated cell proliferation in the urogenital tract resulting in the bladder balding and Hunner's ulcer often seen in IC/BPS.
-
-**Retrieved instead:**
-
-- `PMC10000272` Mendelian Disorders in an Interstitial Cystitis/Bladder Pain Syndrome Cohort. · Discussion
-
-- `PMC10000272` Mendelian Disorders in an Interstitial Cystitis/Bladder Pain Syndrome Cohort. · Discussion
-
-- `PMC10000272` Mendelian Disorders in an Interstitial Cystitis/Bladder Pain Syndrome Cohort. · Discussion
-
----
-
 ## what are the measure we take to make sure that study patients are comparable to each other in an aggregated  N-of-1 trail?
 
 *Evidence rank:* 7 · paper `PMC10106014`

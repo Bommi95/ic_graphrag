@@ -1,4 +1,15 @@
-neo4j==6.4.0
+# Ingestion and graph loading
 requests==2.34.2
+neo4j==6.4.0
+
+# Chunking
 langchain-text-splitters==1.1.3
-tiktoken
+tiktoken==0.14.0
+
+# Embedding and retrieval (BGE-M3)
+sentence-transformers==6.2.0
+torch==2.11.0
+numpy==2.5.4
+
+# LLM calls (question generation, answers, extraction)
+openai==3.36.0
