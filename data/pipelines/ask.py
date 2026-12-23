@@ -5,7 +5,8 @@ Plain-RAG question answering over the Neo4j document layer (the baseline):
        vector   chunk_vec index, BGE-M3 embeddings: matches meaning
        keyword  chunk_ft index, Lucene BM25: matches exact words ("ATP2A2")
        hybrid   both, merged with Reciprocal Rank Fusion (default)
-  2. Keep at most MAX_PER_PAPER chunks per paper, TOP_K in total.
+  2. Re-sort the top RERANK_TOP candidates with a cross-encoder (skip with --no-rerank).
+     Then keep at most --max-per-paper chunks per paper (default 6), TOP_K in total.
   3. Expand each hit to its parent section for context.
   4. An OpenAI model answers only from those sections, citing [n].
 
@@ -14,6 +15,7 @@ Usage:
     python ask.py "What are the side effects of pentosan?"
     python ask.py --mode keyword "..."              # compare search modes
     python ask.py --no-answer "..."                 # retrieval only, no LLM call
+    python ask.py --no-rerank "..."                 # faster, lower-quality ranking
 """
 
 import argparse
@@ -29,9 +31,11 @@ from check_neo4j import load_env
 from text_normalize import normalize_text
 
 MODEL = "BAAI/bge-m3"
+RERANKER = "BAAI/bge-reranker-v2-m3"  # cross-encoder: reads question + chunk together
 TOP_K = 5            # sources given to the LLM
 CANDIDATES = 50      # chunks taken from each search before merging
-MAX_PER_PAPER = 2
+RERANK_TOP = 30      # fused candidates re-scored by the reranker (evidence beyond ~20 is rare)
+MAX_PER_PAPER = 6    # best in evaluation (with and without the reranker)
 RRF_K = 60           # standard Reciprocal Rank Fusion constant
 
 # Each search returns chunk ids in rank order. (db.index.vector.queryNodes is
@@ -93,8 +97,22 @@ def fuse(rankings: dict) -> list:
     return [(cid, scores[cid], ranks[cid]) for cid in sorted(scores, key=scores.get, reverse=True)]
 
 
+def rerank(reranker, question: str, candidates: list) -> list:
+    """Re-sort candidates by a cross-encoder's relevance score. The section path
+    goes in front of the text, so "Results" vs. "Abstract" is visible to the model."""
+    pairs = [(question, f"{c['section']}\n{c['chunk']}") for c in candidates]
+    scores = reranker.predict(pairs, batch_size=8, show_progress_bar=False)
+    for c, s in zip(candidates, scores):
+        c["rerank_score"] = float(s)
+    ranked = sorted(candidates, key=lambda c: c["rerank_score"], reverse=True)
+    for rank, c in enumerate(ranked, 1):
+        c["ranks"]["rerank"] = rank
+    return ranked
+
+
 def retrieve(driver, model, question: str, mode: str, top_k: int = TOP_K,
-             exclude_abstracts: bool = False, max_per_paper: int = MAX_PER_PAPER) -> list:
+             exclude_abstracts: bool = False, max_per_paper: int = MAX_PER_PAPER,
+             reranker=None) -> list:
     question = normalize_text(question)
     rankings = {}
     if mode in ("vector", "hybrid"):
@@ -105,15 +123,21 @@ def retrieve(driver, model, question: str, mode: str, top_k: int = TOP_K,
 
     details = {r["chunk_id"]: dict(r) for r in
                driver.execute_query(DETAILS, ids=[cid for cid, _, _ in fused]).records}
-    hits, per_paper = [], {}
+    candidates = []
     for chunk_id, score, ranks in fused:
         h = details.get(chunk_id)
-        if not h or per_paper.get(h["pmcid"], 0) >= max_per_paper:
+        if not h or (exclude_abstracts and h["parent_id"].endswith("_ABS")):
             continue
-        if exclude_abstracts and h["parent_id"].endswith("_ABS"):
+        candidates.append({**h, "score": score, "ranks": dict(ranks)})
+    if reranker:
+        candidates = rerank(reranker, question, candidates[:RERANK_TOP])
+
+    hits, per_paper = [], {}
+    for h in candidates:
+        if per_paper.get(h["pmcid"], 0) >= max_per_paper:
             continue
         per_paper[h["pmcid"]] = per_paper.get(h["pmcid"], 0) + 1
-        hits.append({**h, "score": score, "ranks": ranks})
+        hits.append(h)
         if len(hits) == top_k:
             break
     return hits
@@ -139,6 +163,8 @@ def show(question: str, hits: list, mode: str):
     for n, h in enumerate(hits, 1):
         # Rank in each search, e.g. "vector #14, keyword #2" ("-" = not in that search's top CANDIDATES)
         ranks = ", ".join(f"{s} #{h['ranks'].get(s, '-')}" for s in ("vector", "keyword") if mode in (s, "hybrid"))
+        if "rerank" in h["ranks"]:
+            ranks += f", reranked #{h['ranks']['rerank']}"
         print(f"\n {n}. {ranks} · {h['title'][:90]} ({h['year']}, {', '.join(h['types'] or [])})")
         print(f"    {h['section'][:100]}")
         print(textwrap.indent(textwrap.fill(" ".join(h["chunk"].split())[:300] + "…", 100), "    "))
@@ -149,22 +175,30 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Ask questions over the IC corpus (plain RAG)")
     parser.add_argument("question", nargs="?", help="omit for interactive mode")
     parser.add_argument("--mode", choices=["hybrid", "vector", "keyword"], default="hybrid")
+    parser.add_argument("--no-rerank", action="store_true",
+                        help=f"skip the reranker ({RERANKER}): ~0.2 s instead of ~10 s per question on CPU")
+    parser.add_argument("--max-per-paper", type=int, default=MAX_PER_PAPER)
     parser.add_argument("--no-answer", action="store_true", help="retrieval only, no LLM call")
     parser.add_argument("--llm", default="gpt-4o", help="OpenAI model for the answer")
     parser.add_argument("--device", default="cpu")
     args = parser.parse_args()
 
     load_env(here.parents[1] / ".env")
-    from sentence_transformers import SentenceTransformer
+    from sentence_transformers import CrossEncoder, SentenceTransformer
     print("Loading BGE-M3…")
     model = SentenceTransformer(MODEL, device=args.device)
+    reranker = None
+    if not args.no_rerank:
+        print("Loading reranker…")
+        reranker = CrossEncoder(RERANKER, device=args.device, max_length=1024)
     client = None if args.no_answer else OpenAI(api_key=os.environ["OPEN_AI_API_KEY"])
 
     auth = (os.environ["NEO4J_USER"], os.environ["NEO4J_PASSWORD"])
     with GraphDatabase.driver(os.environ["NEO4J_URI"], auth=auth) as driver:
         questions = [args.question] if args.question else iter(lambda: input("\nQuestion (empty to quit): ").strip(), "")
         for question in questions:
-            hits = retrieve(driver, model, question, args.mode)
+            hits = retrieve(driver, model, question, args.mode,
+                            max_per_paper=args.max_per_paper, reranker=reranker)
             show(question, hits, args.mode)
             if client and hits:
                 print("\n" + "=" * 100 + "\n" + answer(client, args.llm, question, hits))

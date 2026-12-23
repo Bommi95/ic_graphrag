@@ -270,7 +270,7 @@ Implemented in `ask.py` (`retrieve()`, `--mode vector|keyword|hybrid`); the API 
    - keyword: `chunk_ft`, Lucene BM25 (exact terms such as gene names); Lucene operators in the question are escaped
 3. Merge the two ranked lists with Reciprocal Rank Fusion (`1 / (60 + rank)` summed; ranks only, since cosine and BM25 scores are not comparable).
 4. Limit chunks per paper (`max_per_paper`; 2 by default, 6 tested better on the manual set) and return the top passages with paper metadata and matched section; each hit expands to its parent section for the answer.
-5. **Next:** a reranker (`bge-reranker-v2-m3`, cross-encoder) on the ~50 fused candidates, to fix within-paper ranking (section 8).
+5. Reranker (`--rerank`): a cross-encoder (`bge-reranker-v2-m3`) re-scores the top 30 fused candidates, reading question and chunk (with its section path) together; applied before the per-paper limit. Fixes much of the within-paper ranking problem (section 8); ~10 s per question on CPU. An LLM reranker on the top 5-10 is a possible later step for questions where intent matters.
 6. **Later:** metadata filters inside search. Selective filter (e.g. "RCTs"): compute exact cosine similarity over just the filtered chunks; broad or no filter: over-fetch and filter afterwards. Use in-index filtering if the Neo4j version supports it. Note: `db.index.vector.queryNodes` is deprecated in favor of Cypher's `SEARCH` clause; switch when convenient.
 
 ### `POST /ask`: GraphRAG answers
@@ -337,11 +337,16 @@ Four levels. Test sets live in `eval/` and are versioned with the code.
 | generated (100) | hybrid | 2 | 72% | 73% | 0.639 | 79% | 94% |
 | manual (18) | vector | 6 | 50% | 61% | 0.381 | 67% | 78% |
 | manual (18) | keyword | 6 | 50% | 61% | 0.296 | 61% | 83% |
-| manual (18) | **hybrid** | **6** | **61%** | **78%** | **0.384** | **72%** | **83%** |
+| manual (18) | hybrid | 6 | 61% | 78% | 0.384 | 72% | 83% |
+| manual (18) | **hybrid + reranker** | **6** | **72%** | **78%** | **0.462** | **78%** | **89%** |
+| generated (100) | **hybrid + reranker** | **6** | **92%** | **95%** | **0.817** | **92%** | **96%** |
+
+**Current baseline (the bar GraphRAG must beat): hybrid search + reranker, 6 chunks per paper.** The reranker (`bge-reranker-v2-m3`, top 30 candidates) raised MRR by ~20% on both sets, at ~10 s per question on CPU (vs. ~0.2 s without).
 
 What the results show:
 - Paper-level retrieval works (Paper Hit@5 ~80–95%); picking the right chunk within a paper is the weak spot. Papers restate findings in Abstract, Results and Discussion, chunk headers repeat the title, and synonyms (SERCA2 vs. ATP2A2) defeat keyword search.
-- Raising the per-paper limit from 2 to 6 raised manual-set Hit@10 from 39% to 72% (before one quote correction), but MRR stays low: the evidence is retrieved but ranked low. This motivates the reranker.
+- Raising the per-paper limit from 2 to 6 raised manual-set Hit@10 from 39% to 72% (before one quote correction), but MRR stayed low: the evidence was retrieved but ranked low. The reranker fixed much of that.
+- Evidence beyond rank 20 is rare (MRR@20 ≈ MRR@10), so reranking the top 30 candidates is enough; questions whose evidence is never retrieved need query rewriting or entity aliases, not deeper lists.
 - Excluding abstract chunks improves scores slightly on the generated set, which only asks about body passages; abstracts stay searchable since they may serve broad user questions.
 - Some misses are grading artifacts: general questions ("which neurons regulate bladder pain?") answered by other papers count as misses. One real failure (the "relatives" question) retrieved the wrong sense of "family", which points to query rewriting as a future fix.
 
@@ -353,7 +358,7 @@ Chunk size is judged by both retrieval and extraction measures. If they disagree
 |---|---|---|
 | 0 (done) | Clean data | Fixed pipeline; `IC_QUERY`; `output/ic_bps/` (5,297 papers, 1,026 full text); `papers.jsonl` |
 | 1 (loaded) | Metadata graph | `load_neo4j.py` for papers/authors/journals/MeSH/chemicals; already entity-aware via MeSH, no LLM cost. `/papers` endpoint still to build |
-| 2 (mostly done) | Corpus search + baseline | Done: chunking, embedding, `load_chunks.py`, hybrid search in `ask.py`, two question sets, baseline scores (section 8). Remaining: reranker, final per-paper limit, `/search` endpoint |
+| 2 (mostly done) | Corpus search + baseline | Done: chunking, embedding, `load_chunks.py`, hybrid search in `ask.py`, two question sets, baseline scores (section 8). Reranker added; hybrid + reranker + 6 per paper are the defaults. Remaining for the app: `/search` endpoint |
 | 3 | Extracted graph (pilot) | Schema from MeSH tally + LLM induction; extraction pilot on ~50 docs with structured outputs; labeled extraction set; entity resolution to MeSH |
 | 4 | GraphRAG | Full extraction (Batch API); VectorCypher + Text2Cypher + router; cited `/ask`; compare against the stage 2 baseline |
 | 5 | Deploy | VM, Compose, Caddy, backups |
@@ -365,8 +370,7 @@ Each stage is usable on its own. The LLM cost sits in stage 4 and runs only afte
 | Decision | Options | How to decide |
 |---|---|---|
 | Abstract chunks in search | keep (current) / filter out | Retrieval eval on questions that abstracts should answer; the current test sets only cover body passages |
-| Per-paper limit in search | 2 (default) / 6 (better on the manual set) | Re-check after adding the reranker |
-| Reranker | `bge-reranker-v2-m3` on ~50 candidates | MRR on both question sets; latency on CPU |
+| Reranker speed | CPU ~10 s/question; macOS upgrade (GPU) or fewer candidates | Acceptable for evaluation; matters for interactive use |
 | Query rewriting | none / LLM rewrite into literature vocabulary | Misses like the "relatives" question |
 | UI | Streamlit / JS frontend | Who the users are; Streamlit if mainly internal |
 | OpenAI model for extraction | small/cheap model | Extraction measures on the pilot, cost per chunk |

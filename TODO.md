@@ -68,8 +68,8 @@ The parser currently keeps only captions (label + caption + table footnotes) and
 - [x] `ask.py`: vector / keyword / hybrid (RRF) search, per-paper limit, parent context, cited OpenAI answers.
 - [x] Question sets: 100 generated (`eval/questions.jsonl`) + 18 manual (`eval/questions_manual.jsonl`).
 - [x] Baseline scores (`eval_baseline.py`; see `docs/ARCHITECTURE.md` section 8). Best on the manual set: hybrid, 6 per paper, Hit@5 61%, Hit@10 78%, MRR 0.384.
-- [ ] Reranker (`bge-reranker-v2-m3`) on the ~50 fused candidates; re-score both sets.
-- [ ] Settle the per-paper limit (2 vs. 6) after the reranker.
+- [x] Reranker (`bge-reranker-v2-m3`, top 30, `--rerank`): MRR 0.384 → 0.462 (manual), 0.670 → 0.817 (generated); Parent Hit@5 78% / 92%. ~10 s per question on CPU.
+- [x] Hybrid + reranker + 6 per paper are the defaults in `ask.py` and `eval_baseline.py` (`--no-rerank` for speed).
 - [ ] Decide on abstract chunks in search (keep vs. filter); needs questions abstracts should answer.
 - [ ] Consider query rewriting (LLM) for vocabulary mismatches (e.g. the "relatives" question).
 - [ ] Switch `db.index.vector.queryNodes` (deprecated) to Cypher's `SEARCH` clause.
